@@ -53,11 +53,6 @@ public static class Main
 
     private static bool _initialised;
 
-    /// <summary>
-    /// Shared bring-up for every entry point a title might use to start the
-    /// SDK. Idempotent: whichever of Init/Start/Startup a title calls first
-    /// wins, and later calls only refresh the product id.
-    /// </summary>
     private static void EnsureInitialised(string via, uint? uplayId)
     {
         if (uplayId is not null)
@@ -75,6 +70,14 @@ public static class Main
         MainLogger.FileName = Path.Combine(AOTHelper.CurrentPath, "upc_r1.log");
         MainLogger.CreateNew();
         Log.Information("[{Function}] emulator init (ProductId={ProductId})", via, ProductId);
+        try
+        {
+            SignatureRedirect.Install(UPC_Json.Instance.SignedLoaderPath);
+        }
+        catch (Exception ex)
+        {
+            Log.Warning(ex, "[{Function}] signature redirect failed: {Message}", nameof(EnsureInitialised), ex.Message);
+        }
 
         if (int.TryParse(Environment.GetEnvironmentVariable("UPC_R1_STARTUP_DELAY_MS"), out var delayMs) &&
             delayMs > 0)

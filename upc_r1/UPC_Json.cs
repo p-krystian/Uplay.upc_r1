@@ -54,7 +54,7 @@ public class UPC_Json
     }
 
     public class Coop
-    { 
+    {
         public bool Enabled { get; set; } = false;
         public bool? IsHost { get; set; }
     }
@@ -104,6 +104,7 @@ public class UPC_Json
         public List<Achi> Achis { get; set; } = [];
         public List<Reward> Rewards { get; set; } = [];
         public string AvatarsPath { get; set; } = string.Empty;
+        public string SignedLoaderPath { get; set; } = string.Empty;
         public Coop Coop { get; set; } = new();
     }
 
