@@ -155,7 +155,7 @@ internal static unsafe class SignatureRedirect
             return 0;
 
         byte* optionalHeader = ntHeader + 24;
-        bool is64 = *(ushort*)ntHeader == 0x20B;
+        bool is64 = PtrSize == 8;
         uint* dataDirectory = (uint*)(optionalHeader + (is64 ? 112 : 96));
         uint importRva = dataDirectory[2];      // IMAGE_DIRECTORY_ENTRY_IMPORT
         uint importSize = dataDirectory[3];
