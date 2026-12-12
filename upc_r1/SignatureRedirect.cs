@@ -64,18 +64,25 @@ internal static unsafe class SignatureRedirect
         redirectedPath = Marshal.StringToHGlobalUni(path);
 
         GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (IntPtr)(delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, int>)&HookWinVerifyTrust, out IntPtr ownModule);
+        IntPtr winVerifyTrustHook = (IntPtr)(delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, int>)&HookWinVerifyTrust;
+        IntPtr cryptQueryObjectHook = (IntPtr)(delegate* unmanaged[Stdcall]<uint, IntPtr, uint, uint, uint, IntPtr, IntPtr, IntPtr, IntPtr, IntPtr, IntPtr, int>)&HookCryptQueryObject;
         int patched = 0;
+        int copies = 0;
         List<IntPtr> modules = ModulesInGameDirectory(ownModule);
         Log.Information("[{Function}] {Count} module(s) found in game directory {Directory}",
             nameof(SignatureRedirect.Install), modules.Count, Path.GetDirectoryName(Environment.ProcessPath));
         foreach (IntPtr module in modules)
         {
-            patched += PatchImport(module, WintrustDll, WinVerifyTrustName, (IntPtr)(delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, int>)&HookWinVerifyTrust);
-            patched += PatchImport(module, Crypt32Dll, CryptQueryObjectName, (IntPtr)(delegate* unmanaged[Stdcall]<uint, IntPtr, uint, uint, uint, IntPtr, IntPtr, IntPtr, IntPtr, IntPtr, IntPtr, int>)&HookCryptQueryObject);
+            previousTarget = IntPtr.Zero;
+            patched += PatchImport(module, WintrustDll, WinVerifyTrustName, winVerifyTrustHook);
+            copies += ReplaceStoredPointers(module, previousTarget, winVerifyTrustHook);
+            previousTarget = IntPtr.Zero;
+            patched += PatchImport(module, Crypt32Dll, CryptQueryObjectName, cryptQueryObjectHook);
+            copies += ReplaceStoredPointers(module, previousTarget, cryptQueryObjectHook);
         }
 
-        Log.Information("[{Function}] {Patched} signature import(s) redirected to {Path}",
-            nameof(SignatureRedirect.Install), patched, path);
+        Log.Information("[{Function}] {Patched} signature import(s) and {Copies} stored copie(s) redirected to {Path}",
+            nameof(SignatureRedirect.Install), patched, copies, path);
     }
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
@@ -118,6 +125,8 @@ internal static unsafe class SignatureRedirect
             // The caller closes the verification state later with its own struct.
             if (dataLength >= HWVTStateDataOffset + PtrSize)
                 Marshal.WriteIntPtr(data, HWVTStateDataOffset, Marshal.ReadIntPtr(dataCopy, HWVTStateDataOffset));
+            Log.Information("[SignatureRedirect] WinVerifyTrust {Original} redirected to {Redirected}, result 0x{Result:X8}",
+                Marshal.PtrToStringUni(Marshal.ReadIntPtr(file, PtrSize)), Marshal.PtrToStringUni(redirectedPath), (uint)result);
             return result;
         }
         finally
@@ -139,7 +148,11 @@ internal static unsafe class SignatureRedirect
         IntPtr pdwFormatType, IntPtr phCertStore, IntPtr phMsg, IntPtr ppvContext)
     {
         if (dwObjectType == CERT_QUERY_OBJECT_FILE && redirectedPath != IntPtr.Zero)
+        {
+            Log.Information("[SignatureRedirect] CryptQueryObject {Original} redirected to {Redirected}",
+                Marshal.PtrToStringUni(pvObject), Marshal.PtrToStringUni(redirectedPath));
             pvObject = redirectedPath;
+        }
 
         return realCryptQueryObject(dwObjectType, pvObject, dwExpectedContentTypeFlags, dwExpectedFormatTypeFlags,
             dwFlags, pdwMsgAndCertEncodingType, pdwContentType, pdwFormatType, phCertStore, phMsg, ppvContext);
@@ -196,12 +209,81 @@ internal static unsafe class SignatureRedirect
                     continue;
                 if (VirtualProtect(slot, (nuint)PtrSize, PAGE_READWRITE, out uint oldProtect) == 0)
                     continue;
+                previousTarget = Marshal.ReadIntPtr(slot);
                 Marshal.WriteIntPtr(slot, hook);
                 VirtualProtect(slot, (nuint)PtrSize, oldProtect, out _);
                 patched++;
             }
         }
         return patched;
+    }
+
+    // Address an import table entry held right before it was replaced.
+    private static IntPtr previousTarget;
+
+    private static int ReplaceStoredPointers(IntPtr module, IntPtr target, IntPtr hook)
+    {
+        const uint MEM_COMMIT = 0x1000;
+        const uint PAGE_GUARD = 0x100;
+        const uint PAGE_NOACCESS = 0x01;
+        const uint Readable = 0xEE;   // read or copy-on-write access, with or without execution
+
+        if (target == IntPtr.Zero || target == hook)
+            return 0;
+        int regionSizeOffset = PtrSize == 8 ? 24 : 12;
+        int stateOffset = PtrSize == 8 ? 32 : 16;
+        int protectOffset = PtrSize == 8 ? 36 : 20;
+        int informationSize = PtrSize == 8 ? 48 : 28;
+
+        long start = module.ToInt64();
+        long end = start + SizeOfImage(module);
+        int replaced = 0;
+        IntPtr information = Marshal.AllocHGlobal(informationSize);
+        try
+        {
+            for (long address = start; address < end;)
+            {
+                if (VirtualQuery((IntPtr)address, information, (nuint)informationSize) == 0)
+                    break;
+                long regionStart = Marshal.ReadIntPtr(information, 0).ToInt64();
+                long regionEnd = regionStart + Marshal.ReadIntPtr(information, regionSizeOffset).ToInt64();
+                uint state = (uint)Marshal.ReadInt32(information, stateOffset);
+                uint protect = (uint)Marshal.ReadInt32(information, protectOffset);
+                if (state == MEM_COMMIT && (protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0 && (protect & Readable) != 0)
+                    replaced += ReplacePointersInRange(Math.Max(regionStart, start), Math.Min(regionEnd, end), target, hook);
+                if (regionEnd <= address)
+                    break;
+                address = regionEnd;
+            }
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(information);
+        }
+        return replaced;
+    }
+
+    private static int ReplacePointersInRange(long from, long to, IntPtr target, IntPtr hook)
+    {
+        int replaced = 0;
+        for (long address = (from + PtrSize - 1) & ~(long)(PtrSize - 1); address + PtrSize <= to; address += PtrSize)
+        {
+            if (*(IntPtr*)address != target)
+                continue;
+            if (VirtualProtect((IntPtr)address, (nuint)PtrSize, PAGE_READWRITE, out uint oldProtect) == 0)
+                continue;
+            *(IntPtr*)address = hook;
+            VirtualProtect((IntPtr)address, (nuint)PtrSize, oldProtect, out _);
+            replaced++;
+        }
+        return replaced;
+    }
+
+    private static int SizeOfImage(IntPtr module)
+    {
+        byte* baseAddress = (byte*)module;
+        byte* ntHeader = baseAddress + *(int*)(baseAddress + 0x3C);
+        return (int)*(uint*)(ntHeader + 24 + 56);
     }
 
     private static List<IntPtr> ModulesInGameDirectory(IntPtr ownModule)
@@ -266,4 +348,7 @@ internal static unsafe class SignatureRedirect
 
     [DllImport("kernel32.dll")]
     private static extern int VirtualProtect(IntPtr address, nuint size, uint newProtect, out uint oldProtect);
+
+    [DllImport("kernel32.dll")]
+    private static extern nuint VirtualQuery(IntPtr address, IntPtr buffer, nuint length);
 }
