@@ -104,6 +104,12 @@ public class UPC_Json
         public List<Achi> Achis { get; set; } = [];
         public List<Reward> Rewards { get; set; } = [];
         public string AvatarsPath { get; set; } = string.Empty;
+        /// <summary>
+        /// Original, Ubisoft-signed loader (for example a copy of uplay_r1_loader64.dll).
+        /// When set, signature checks made by the game are redirected to this file.
+        /// Relative paths are resolved against the directory of upc.json.
+        /// </summary>
+        public string SignedLoaderPath { get; set; } = string.Empty;
         public Coop Coop { get; set; } = new();
     }
 
