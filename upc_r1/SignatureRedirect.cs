@@ -65,7 +65,10 @@ internal static unsafe class SignatureRedirect
 
         GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (IntPtr)(delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, int>)&HookWinVerifyTrust, out IntPtr ownModule);
         int patched = 0;
-        foreach (IntPtr module in ModulesInGameDirectory(ownModule))
+        List<IntPtr> modules = ModulesInGameDirectory(ownModule);
+        Log.Information("[{Function}] {Count} module(s) found in game directory {Directory}",
+            nameof(SignatureRedirect.Install), modules.Count, Path.GetDirectoryName(Environment.ProcessPath));
+        foreach (IntPtr module in modules)
         {
             patched += PatchImport(module, WintrustDll, WinVerifyTrustName, (IntPtr)(delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, int>)&HookWinVerifyTrust);
             patched += PatchImport(module, Crypt32Dll, CryptQueryObjectName, (IntPtr)(delegate* unmanaged[Stdcall]<uint, IntPtr, uint, uint, uint, IntPtr, IntPtr, IntPtr, IntPtr, IntPtr, IntPtr, int>)&HookCryptQueryObject);
@@ -223,9 +226,10 @@ internal static unsafe class SignatureRedirect
             for (int more = Module32FirstW(snapshot, entry); more != 0; more = Module32NextW(snapshot, entry))
             {
                 IntPtr hModule = Marshal.ReadIntPtr(entry, PtrSize == 8 ? ModuleOffset : ModuleOffset32);
+                string path = Marshal.PtrToStringUni(entry + exePathOffset) ?? string.Empty;
+                Log.Verbose("[SignatureRedirect] module {Module}", path);
                 if (hModule == ownModule)
                     continue;
-                string path = Marshal.PtrToStringUni(entry + exePathOffset) ?? string.Empty;
                 if (string.Equals(Path.GetDirectoryName(path), gameDirectory, StringComparison.OrdinalIgnoreCase))
                     modules.Add(hModule);
             }
